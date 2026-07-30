@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Image Processing Pipeline</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #12181f;
+    --border: #1f2937;
+    --text: #d6dee6;
+    --muted: #7d8a99;
+    --accent: #4fd1c5;
+    --queued: #a1a1aa;
+    --processing: #eab308;
+    --done: #4fd1c5;
+    --failed: #ef4444;
+    --dead: #7c3aed;
+    --mono: "SF Mono", "JetBrains Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--mono);
+    padding: 40px 20px;
+  }
+  .wrap { max-width: 920px; margin: 0 auto; }
+  h1 {
+    font-size: 20px;
+    letter-spacing: 0.5px;
+    margin: 0 0 4px 0;
+  }
+  .subtitle { color: var(--muted); font-size: 13px; margin-bottom: 28px; }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 20px;
+    margin-bottom: 20px;
+  }
+  .drop {
+    border: 1px dashed var(--border);
+    border-radius: 6px;
+    padding: 24px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .drop.active { border-color: var(--accent); color: var(--accent); }
+  input[type=file] { display: none; }
+  select, button {
+    font-family: var(--mono);
+    background: #0d1117;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 8px 10px;
+    font-size: 13px;
+  }
+  button {
+    background: var(--accent);
+    color: #05201d;
+    border: none;
+    cursor: pointer;
+    font-weight: 600;
+  }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  .row { display: flex; gap: 10px; align-items: center; margin-top: 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 10px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .badge.queued { background: rgba(161,161,170,0.15); color: var(--queued); }
+  .badge.processing { background: rgba(234,179,8,0.15); color: var(--processing); }
+  .badge.done { background: rgba(79,209,197,0.15); color: var(--done); }
+  .badge.failed { background: rgba(239,68,68,0.15); color: var(--failed); }
+  .badge.dead_letter { background: rgba(124,58,237,0.15); color: var(--dead); }
+  .file-link { color: var(--accent); text-decoration: none; }
+  .empty { color: var(--muted); font-size: 13px; padding: 10px 0; }
+  .err { color: var(--failed); font-size: 12px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useRef } = React;
+
+// Point this at wherever the FastAPI backend is running.
+const API_BASE = window.API_BASE || "http://localhost:8000";
+
+// NOTE: this key is visible to anyone who views this page's source or
+// inspects network requests — it's not a real secret in a browser-only
+// app like this one. It deters casual/automated abuse of the raw API,
+// not a motivated attacker. Set it via window.API_KEY before this script
+// runs if you don't want to hardcode it here.
+const API_KEY = window.API_KEY || "dev-only-key-change-me";
+
+function StatusBadge({ status }) {
+  return <span className={`badge ${status}`}>{status.replace("_", " ")}</span>;
+}
+
+// Formats an ISO timestamp for display; returns an em dash if not set yet
+// (e.g. "generated at" is null until a job actually reaches "done").
+function formatTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "—";
+  return d.toLocaleString(undefined, {
+    month: "short", day: "numeric",
+    hour: "2-digit", minute: "2-digit",
+  });
+}
+
+function App() {
+  const [files, setFiles] = useState([]);
+  const [format, setFormat] = useState("jpeg");
+  const [resizeWidth, setResizeWidth] = useState("");
+  const [quality, setQuality] = useState(85);
+  const [jobs, setJobs] = useState([]);
+  const [dragActive, setDragActive] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState(null);
+  const [resetting, setResetting] = useState(false);
+  const inputRef = useRef(null);
+
+  const fetchJobs = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/jobs`, {
+        headers: { "X-API-Key": API_KEY },
+      });
+      if (res.status === 401) throw new Error("Unauthorized — check API key");
+      if (!res.ok) throw new Error("Could not reach the API");
+      setJobs(await res.json());
+      setError(null);
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+
+  // Merge a single job update (pushed over SSE) into the existing list,
+  // replacing it if we already have that job or prepending it if it's new.
+  const applyJobUpdate = (updated) => {
+    setJobs((prev) => {
+      const idx = prev.findIndex((j) => j.id === updated.id);
+      if (idx === -1) return [updated, ...prev];
+      const next = [...prev];
+      next[idx] = { ...next[idx], ...updated };
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    fetchJobs(); // initial snapshot on load
+
+    // EventSource can't send custom headers, so the API key travels as a
+    // query param here instead of the X-API-Key header used elsewhere.
+    const es = new EventSource(
+      `${API_BASE}/jobs/stream?api_key=${encodeURIComponent(API_KEY)}`
+    );
+    es.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === "reset") {
+          setJobs([]);
+        } else {
+          applyJobUpdate(msg);
+        }
+        setError(null);
+      } catch {
+        // ignore malformed/heartbeat payloads
+      }
+    };
+    es.onerror = () => {
+      // EventSource auto-reconnects on its own; just surface a status hint.
+      setError("Live updates disconnected — retrying…");
+    };
+
+    return () => es.close();
+  }, []);
+
+  const handleUpload = async () => {
+    if (files.length === 0) return;
+    setUploading(true);
+    setError(null);
+
+    const uploadOne = async (f) => {
+      const form = new FormData();
+      form.append("file", f);
+      form.append("target_format", format);
+      if (resizeWidth) form.append("resize_width", resizeWidth);
+      form.append("quality", quality);
+      const res = await fetch(`${API_BASE}/jobs/upload`, {
+        method: "POST",
+        headers: { "X-API-Key": API_KEY },
+        body: form,
+      });
+      if (!res.ok) throw new Error(`Upload failed: ${f.name}`);
+    };
+
+    // Fire all uploads at once — this is the whole point of the queue:
+    // the API accepts every job instantly and the worker absorbs the burst.
+    const results = await Promise.allSettled(files.map(uploadOne));
+    const failed = results.filter((r) => r.status === "rejected");
+    if (failed.length > 0) {
+      setError(`${failed.length} of ${files.length} file(s) failed to upload`);
+    }
+
+    setFiles([]);
+    await fetchJobs();
+    setUploading(false);
+  };
+
+  return (
+    <div className="wrap">
+      <h1>image processing pipeline</h1>
+      <div className="subtitle">upload → queue → worker → storage</div>
+
+      <div className="panel">
+        <div
+          className={`drop ${dragActive ? "active" : ""}`}
+          onClick={() => inputRef.current.click()}
+          onDragOver={(e) => { e.preventDefault(); setDragActive(true); }}
+          onDragLeave={() => setDragActive(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragActive(false);
+            if (e.dataTransfer.files.length) {
+              setFiles(Array.from(e.dataTransfer.files));
+            }
+          }}
+        >
+          {files.length > 0
+            ? `${files.length} file${files.length > 1 ? "s" : ""} selected: ${files.map(f => f.name).join(", ")}`
+            : "click or drop image files here (multiple allowed)"}
+        </div>
+        <input
+          ref={inputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          onChange={(e) => setFiles(Array.from(e.target.files))}
+        />
+        <div className="row">
+          <select value={format} onChange={(e) => setFormat(e.target.value)}>
+            <option value="jpeg">jpeg</option>
+            <option value="png">png</option>
+            <option value="webp">webp</option>
+          </select>
+          <input
+            type="number"
+            placeholder="resize width (px)"
+            value={resizeWidth}
+            onChange={(e) => setResizeWidth(e.target.value)}
+            style={{ width: "150px" }}
+          />
+          <input
+            type="number"
+            min="1"
+            max="100"
+            value={quality}
+            onChange={(e) => setQuality(e.target.value)}
+            title="quality (1-100)"
+            style={{ width: "70px" }}
+          />
+          <button onClick={handleUpload} disabled={files.length === 0 || uploading}>
+            {uploading ? "uploading…" : files.length > 1 ? `submit ${files.length} jobs` : "submit job"}
+          </button>
+        </div>
+        {error && <div className="err">{error}</div>}
+      </div>
+
+      <div className="panel">
+        <table>
+          <thead>
+            <tr>
+              <th>file</th>
+              <th>format</th>
+              <th>status</th>
+              <th>retries</th>
+              <th>uploaded at</th>
+              <th>generated at</th>
+              <th>output</th>
+            </tr>
+          </thead>
+          <tbody>
+            {jobs.map((j) => (
+              <tr key={j.id}>
+                <td>{j.original_filename}</td>
+                <td>{j.target_format}</td>
+                <td><StatusBadge status={j.status} /></td>
+                <td>{j.retries}</td>
+                <td>{formatTime(j.created_at)}</td>
+                <td>{formatTime(j.completed_at)}</td>
+                <td>
+                  {j.status === "done" ? (
+                    <a
+                      className="file-link"
+                      href={`${API_BASE}/jobs/${j.id}/download?api_key=${encodeURIComponent(API_KEY)}`}
+                    >
+                      download
+                    </a>
+                  ) : j.error_message ? (
+                    <span title={j.error_message}>error ↗</span>
+                  ) : (
+                    "—"
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {jobs.length === 0 && <div className="empty">no jobs yet — upload a file above</div>}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
